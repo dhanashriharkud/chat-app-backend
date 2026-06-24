@@ -2,7 +2,9 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Message = require('../models/Message');
 
-const userSocketMap = {}; // userId -> socketId
+const userSocketMap = {}; // userId -> Set<socketId>
+
+const getOnlineUserIds = () => Object.keys(userSocketMap);
 
 const initSocket = (io) => {
   // Auth middleware for socket
@@ -24,7 +26,10 @@ const initSocket = (io) => {
 
   io.on('connection', async (socket) => {
     const userId = socket.user._id.toString();
-    userSocketMap[userId] = socket.id;
+    if (!userSocketMap[userId]) {
+      userSocketMap[userId] = new Set();
+    }
+    userSocketMap[userId].add(socket.id);
 
     console.log(`User connected: ${socket.user.name} (${userId})`);
 
@@ -33,7 +38,7 @@ const initSocket = (io) => {
     io.emit('user_status', { userId, isOnline: true });
 
     // Send online users list
-    socket.emit('online_users', Object.keys(userSocketMap));
+    io.emit('online_users', getOnlineUserIds());
 
     // Handle sending messages
     socket.on('send_message', async (data) => {
@@ -52,9 +57,11 @@ const initSocket = (io) => {
         ]);
 
         // Send to receiver if online
-        const receiverSocketId = userSocketMap[receiverId];
-        if (receiverSocketId) {
-          io.to(receiverSocketId).emit('receive_message', populated);
+        const receiverSocketIds = userSocketMap[receiverId];
+        if (receiverSocketIds) {
+          receiverSocketIds.forEach(socketId => {
+            io.to(socketId).emit('receive_message', populated);
+          });
         }
 
         // Confirm to sender
@@ -66,16 +73,20 @@ const initSocket = (io) => {
 
     // Typing indicators
     socket.on('typing_start', ({ receiverId }) => {
-      const receiverSocketId = userSocketMap[receiverId];
-      if (receiverSocketId) {
-        io.to(receiverSocketId).emit('typing_start', { senderId: userId });
+      const receiverSocketIds = userSocketMap[receiverId];
+      if (receiverSocketIds) {
+        receiverSocketIds.forEach(socketId => {
+          io.to(socketId).emit('typing_start', { senderId: userId });
+        });
       }
     });
 
     socket.on('typing_stop', ({ receiverId }) => {
-      const receiverSocketId = userSocketMap[receiverId];
-      if (receiverSocketId) {
-        io.to(receiverSocketId).emit('typing_stop', { senderId: userId });
+      const receiverSocketIds = userSocketMap[receiverId];
+      if (receiverSocketIds) {
+        receiverSocketIds.forEach(socketId => {
+          io.to(socketId).emit('typing_stop', { senderId: userId });
+        });
       }
     });
 
@@ -85,23 +96,32 @@ const initSocket = (io) => {
         { sender: senderId, receiver: userId, read: false },
         { read: true }
       );
-      const senderSocketId = userSocketMap[senderId];
-      if (senderSocketId) {
-        io.to(senderSocketId).emit('messages_read', { by: userId });
+      const senderSocketIds = userSocketMap[senderId];
+      if (senderSocketIds) {
+        senderSocketIds.forEach(socketId => {
+          io.to(socketId).emit('messages_read', { by: userId });
+        });
       }
     });
 
     // Disconnect
     socket.on('disconnect', async () => {
-      delete userSocketMap[userId];
+      userSocketMap[userId]?.delete(socket.id);
       console.log(`User disconnected: ${socket.user.name}`);
+
+      if (userSocketMap[userId]?.size) {
+        io.emit('online_users', getOnlineUserIds());
+        return;
+      }
+
+      delete userSocketMap[userId];
 
       await User.findByIdAndUpdate(userId, {
         isOnline: false,
         lastSeen: new Date()
       });
-
       io.emit('user_status', { userId, isOnline: false });
+      io.emit('online_users', getOnlineUserIds());
     });
   });
 };
